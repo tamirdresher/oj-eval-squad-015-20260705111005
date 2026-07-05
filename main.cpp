@@ -4,12 +4,12 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#include <map>
+#include <set>
 
 using namespace std;
 
 const char* DATA_FILE = "data.db";
-const int BLOCK_SIZE = 4096;
-const int MAX_RECORDS_PER_BLOCK = 60;
 
 struct Record {
     char key[65];
@@ -35,191 +35,114 @@ struct Record {
     }
 };
 
-struct Block {
-    int count;
-    Record records[MAX_RECORDS_PER_BLOCK];
-    long next_block;
-    
-    Block() : count(0), next_block(-1) {}
-};
-
 class FileStorage {
 private:
-    fstream file;
-    long first_block;
+    FILE* file;
+    map<string, set<pair<int, long>>> index;  // key -> (value, file_position)
+    long next_pos;
     
-    long allocate_block() {
-        file.seekg(0, ios::end);
-        long pos = file.tellg();
-        Block block;
-        file.write((char*)&block, sizeof(Block));
-        file.flush();
-        return pos;
-    }
-    
-    void write_block(long pos, const Block& block) {
-        file.seekp(pos);
-        file.write((char*)&block, sizeof(Block));
-        file.flush();
-    }
-    
-    Block read_block(long pos) {
-        Block block;
-        file.seekg(pos);
-        file.read((char*)&block, sizeof(Block));
-        return block;
-    }
-    
-    void write_header() {
-        file.seekp(0);
-        file.write((char*)&first_block, sizeof(long));
-        file.flush();
-    }
-    
-    void read_header() {
-        file.seekg(0);
-        if (file.read((char*)&first_block, sizeof(long)).gcount() != sizeof(long)) {
-            first_block = -1;
+    void load_index() {
+        if (!file) return;
+        fseek(file, 0, SEEK_END);
+        long file_size = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        
+        next_pos = 0;
+        while (next_pos < file_size) {
+            Record rec;
+            fseek(file, next_pos, SEEK_SET);
+            if (fread(&rec, sizeof(Record), 1, file) != 1) break;
+            if (rec.key[0] != '\0') {  // Valid record
+                index[string(rec.key)].insert({rec.value, next_pos});
+            }
+            next_pos += sizeof(Record);
         }
+    }
+    
+    void write_record(const Record& rec, long pos) {
+        fseek(file, pos, SEEK_SET);
+        fwrite(&rec, sizeof(Record), 1, file);
+        fflush(file);
+    }
+    
+    Record read_record(long pos) {
+        Record rec;
+        fseek(file, pos, SEEK_SET);
+        fread(&rec, sizeof(Record), 1, file);
+        return rec;
     }
     
 public:
     FileStorage() {
-        bool exists = ifstream(DATA_FILE).good();
-        
-        if (exists) {
-            file.open(DATA_FILE, ios::in | ios::out | ios::binary);
-            read_header();
-        } else {
-            file.open(DATA_FILE, ios::out | ios::binary);
-            file.close();
-            file.open(DATA_FILE, ios::in | ios::out | ios::binary);
-            first_block = -1;
-            write_header();
+        file = fopen(DATA_FILE, "rb+");
+        if (!file) {
+            file = fopen(DATA_FILE, "wb+");
+        }
+        if (file) {
+            load_index();
         }
     }
     
     ~FileStorage() {
-        if (file.is_open()) {
-            file.close();
+        if (file) {
+            fclose(file);
         }
     }
     
     void insert(const string& key, int value) {
+        // Check if already exists
+        bool exists = false;
+        if (index.count(key)) {
+            for (auto& p : index[key]) {
+                if (p.first == value) {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if (exists) return;
+        
+        // Write new record
         Record rec(key, value);
-        
-        if (first_block == -1) {
-            first_block = sizeof(long);
-            Block block;
-            block.count = 1;
-            block.records[0] = rec;
-            write_block(first_block, block);
-            write_header();
-            return;
-        }
-        
-        long current_pos = first_block;
-        long prev_pos = -1;
-        
-        while (current_pos != -1) {
-            Block block = read_block(current_pos);
-            
-            // Check if record already exists
-            for (int i = 0; i < block.count; i++) {
-                if (block.records[i] == rec) {
-                    return; // Duplicate, don't insert
-                }
-            }
-            
-            // Find insertion position
-            int insert_pos = 0;
-            while (insert_pos < block.count && block.records[insert_pos] < rec) {
-                insert_pos++;
-            }
-            
-            // If we should insert in this block
-            if (insert_pos < block.count || block.next_block == -1) {
-                if (block.count < MAX_RECORDS_PER_BLOCK) {
-                    // Insert in current block
-                    for (int i = block.count; i > insert_pos; i--) {
-                        block.records[i] = block.records[i-1];
-                    }
-                    block.records[insert_pos] = rec;
-                    block.count++;
-                    write_block(current_pos, block);
-                    return;
-                } else {
-                    // Block is full, split
-                    Block new_block;
-                    int mid = MAX_RECORDS_PER_BLOCK / 2;
-                    
-                    // Move second half to new block
-                    for (int i = mid; i < block.count; i++) {
-                        new_block.records[i - mid] = block.records[i];
-                        new_block.count++;
-                    }
-                    block.count = mid;
-                    
-                    long new_pos = allocate_block();
-                    new_block.next_block = block.next_block;
-                    block.next_block = new_pos;
-                    
-                    write_block(current_pos, block);
-                    write_block(new_pos, new_block);
-                    
-                    // Retry insertion
-                    insert(key, value);
-                    return;
-                }
-            }
-            
-            prev_pos = current_pos;
-            current_pos = block.next_block;
-        }
+        long pos = next_pos;
+        write_record(rec, pos);
+        index[key].insert({value, pos});
+        next_pos += sizeof(Record);
     }
     
     void remove(const string& key, int value) {
-        if (first_block == -1) return;
+        if (!index.count(key)) return;
         
-        Record rec(key, value);
-        long current_pos = first_block;
+        auto& positions = index[key];
+        long pos_to_remove = -1;
         
-        while (current_pos != -1) {
-            Block block = read_block(current_pos);
-            
-            for (int i = 0; i < block.count; i++) {
-                if (block.records[i] == rec) {
-                    // Found it, remove
-                    for (int j = i; j < block.count - 1; j++) {
-                        block.records[j] = block.records[j + 1];
-                    }
-                    block.count--;
-                    write_block(current_pos, block);
-                    return;
-                }
+        for (auto it = positions.begin(); it != positions.end(); ++it) {
+            if (it->first == value) {
+                pos_to_remove = it->second;
+                positions.erase(it);
+                break;
             }
-            
-            current_pos = block.next_block;
+        }
+        
+        if (pos_to_remove >= 0) {
+            // Mark record as deleted (set key[0] = 0)
+            Record rec;
+            memset(&rec, 0, sizeof(Record));
+            write_record(rec, pos_to_remove);
+        }
+        
+        if (positions.empty()) {
+            index.erase(key);
         }
     }
     
     vector<int> find(const string& key) {
         vector<int> result;
         
-        if (first_block == -1) return result;
+        if (!index.count(key)) return result;
         
-        long current_pos = first_block;
-        
-        while (current_pos != -1) {
-            Block block = read_block(current_pos);
-            
-            for (int i = 0; i < block.count; i++) {
-                if (strcmp(block.records[i].key, key.c_str()) == 0) {
-                    result.push_back(block.records[i].value);
-                }
-            }
-            
-            current_pos = block.next_block;
+        for (auto& p : index[key]) {
+            result.push_back(p.first);
         }
         
         sort(result.begin(), result.end());
